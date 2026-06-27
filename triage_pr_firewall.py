@@ -26,7 +26,7 @@ Example workflow step:
   - name: PR Firewall triage
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    run: python triage-pr-firewall/triage_pr_firewall.py
+    run: python triage_pr_firewall.py
 
 Local testing:
   python triage_pr_firewall.py --diff-file /path/to/pr.diff --dry-run
@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 
-DEFAULT_COMMENT_TAG = "<!-- triage-pr-firewall -->"
+DEFAULT_COMMENT_TAG = ""
 
 # -----------------------------
 # Risk categorization (heuristics)
@@ -208,11 +208,7 @@ def file_category(path: str) -> str:
 
 
 def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
-    """Parse unified diff into per-file hunks.
-
-    Returns list of items:
-      {path: str, additions: int, deletions: int, lines: [str]}
-    """
+    """Parse unified diff into per-file hunks."""
     files: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
 
@@ -326,7 +322,6 @@ def parse_dependency_changes(files: List[Dict[str, Any]]) -> Tuple[List[str], Li
                     if reason:
                         alerts.append(DepAlert(name=mod, reason=reason))
 
-        # lockfile/manifest shift
         if (
             path_lower.endswith("package-lock.json")
             or path_lower.endswith("requirements.txt")
@@ -344,7 +339,6 @@ def parse_dependency_changes(files: List[Dict[str, Any]]) -> Tuple[List[str], Li
                         )
                     )
 
-    # De-dup modules
     seen = set()
     uniq_modules: List[str] = []
     for m in added_modules:
@@ -352,7 +346,6 @@ def parse_dependency_changes(files: List[Dict[str, Any]]) -> Tuple[List[str], Li
             seen.add(m)
             uniq_modules.append(m)
 
-    # De-dup alerts
     al_seen = set()
     uniq_alerts: List[DepAlert] = []
     for a in alerts:
@@ -580,7 +573,6 @@ def make_comment_markdown(
 # GitHub API helpers
 # -----------------------------
 
-
 def github_api_request(
     url: str,
     token: str,
@@ -628,15 +620,34 @@ def get_repo_full_name() -> str:
 
 
 def get_pr_diff_from_api(owner: str, repo: str, pr_number: int, token: str) -> str:
-    pr_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
-    status, data = github_api_request(pr_url, token=token)
-    if status >= 300:
-        raise RuntimeError(f"GitHub API fetch PR failed: status={status} body={data[:500]!r}")
+    # ─── READ LOCALLY FIRST ───
+    # Pull diff/patch payload metadata keys directly from context runner payload config file
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    diff_url = None
+    patch_url = None
 
-    payload = json.loads(data.decode("utf-8"))
-    diff_url = payload.get("diff_url")
-    patch_url = payload.get("patch_url")
+    if event_path and os.path.exists(event_path):
+        try:
+            with open(event_path, "r", encoding="utf-8") as f:
+                event_data = json.load(f)
+                pr_data = event_data.get("pull_request", {})
+                diff_url = pr_data.get("diff_url")
+                patch_url = pr_data.get("patch_url")
+        except Exception as e:
+            print(f"Note: Could not parse local event file for URLs: {e}")
 
+    # ─── FALLBACK: HIT REST API MANUALLY IF LOCAL RETRIEVAL EMPTY ───
+    if not diff_url:
+        pr_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
+        status, data = github_api_request(pr_url, token=token)
+        if status >= 300:
+            raise RuntimeError(f"GitHub API fetch PR failed: status={status} body={data[:500]!r}")
+
+        payload = json.loads(data.decode("utf-8"))
+        diff_url = payload.get("diff_url")
+        patch_url = payload.get("patch_url")
+
+    # ─── EXECUTE STREAM DOWNLOAD ───
     if diff_url:
         status2, data2 = github_api_request(
             diff_url,
@@ -650,10 +661,6 @@ def get_pr_diff_from_api(owner: str, repo: str, pr_number: int, token: str) -> s
         status3, data3 = github_api_request(patch_url, token=token)
         if status3 < 300 and data3:
             return data3.decode("utf-8", errors="replace")
-
-    patch_inline = payload.get("patch")
-    if patch_inline:
-        return patch_inline
 
     raise RuntimeError("GitHub PR payload lacked diff/patch URLs.")
 
@@ -715,19 +722,10 @@ def post_or_update_comment(repo_full: str, pr_number: int, token: str, markdown:
 
 
 # -----------------------------
-# OSV integration (real-time vuln)
+# OSV integration
 # -----------------------------
 
-
 def osv_query(package_name: str, package_version: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Query OSV for a package (and optional version).
-
-    Uses OSV JSON API:
-      https://api.osv.dev/v1/query
-
-    Returns list of vulnerability objects.
-    """
-
     url = "https://api.osv.dev/v1/query"
 
     query: Dict[str, Any] = {
@@ -766,7 +764,6 @@ def try_osv_enrichment(dependency_modules: List[str], osv_enabled: bool) -> List
     alerts: List[DepAlert] = []
 
     for mod in dependency_modules:
-        # Best-effort: OSV can accept just name. We don't know the exact version from diff heuristics.
         vulns = osv_query(mod, None)
         if not vulns:
             continue
@@ -781,9 +778,8 @@ def try_osv_enrichment(dependency_modules: List[str], osv_enabled: bool) -> List
 
 
 # -----------------------------
-# Main
+# Main Execution Loop
 # -----------------------------
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="PR Firewall triage")
@@ -793,7 +789,7 @@ def main() -> int:
     parser.add_argument(
         "--no-osv",
         action="store_true",
-        help="Disable OSV enrichment (fallback to offline heuristics only)",
+        help="Disable OSV enrichment",
     )
     args = parser.parse_args()
 
@@ -808,8 +804,7 @@ def main() -> int:
     except Exception:
         pr_number = int(os.environ.get("PR_NUMBER", "0"))
 
-    # Diff input
-    if args.diff_file:
+    if args.diff-file:
         with open(args.diff_file, "r", encoding="utf-8", errors="replace") as f:
             diff_text = f.read()
     else:
@@ -827,10 +822,8 @@ def main() -> int:
     files = parse_unified_diff(diff_text)
     dependency_modules, dep_alerts = parse_dependency_changes(files)
 
-    # OSV enrichment (real-time vuln intelligence)
     osv_alerts = try_osv_enrichment(dependency_modules, osv_enabled=osv_enabled)
 
-    # Merge and re-score
     merged_alerts: List[DepAlert] = []
     seen = set()
     for a in dep_alerts + osv_alerts:
@@ -854,7 +847,6 @@ def main() -> int:
     if args.dry_run:
         return 0
 
-    # Post comment if possible
     if not token or pr_number == 0 or repo_full == "unknown/repo":
         return 0
 
@@ -878,4 +870,3 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"triage_pr_firewall failed: {e}", file=sys.stderr)
         sys.exit(1)
-
