@@ -1,0 +1,27 @@
+name: PR Firewall triage
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run PR Firewall
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # OSV enrichment can be disabled by setting OSV_ENABLED=false in the workflow env.
+          OSV_ENABLED: ${{ vars.OSV_ENABLED || 'true' }}
+        run: |
+          python triage-pr-firewall/triage_pr_firewall.py
+
