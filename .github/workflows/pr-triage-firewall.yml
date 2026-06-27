@@ -23,5 +23,5 @@ jobs:
           # OSV enrichment can be disabled by setting OSV_ENABLED=false in the workflow env.
           OSV_ENABLED: ${{ vars.OSV_ENABLED || 'true' }}
         run: |
-          python Pull-Request-Firewall/triage_pr_firewall.py
+          python triage_pr_firewall.py
 
