@@ -804,7 +804,7 @@ def main() -> int:
     except Exception:
         pr_number = int(os.environ.get("PR_NUMBER", "0"))
 
-    if args.diff-file:
+    if args.diff_file:
         with open(args.diff_file, "r", encoding="utf-8", errors="replace") as f:
             diff_text = f.read()
     else:
